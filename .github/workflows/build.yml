@@ -1,0 +1,120 @@
+name: HuntersOS Kernel
+
+on:
+  workflow_dispatch:
+    inputs:
+      nama:
+        description: Nama kernel
+        required: true
+        default: HuntersOS
+
+permissions:
+  contents: read
+
+env:
+  SUMBER: https://android.googlesource.com
+  TAG: android15-6.6-2026-01_r41
+  COMMIT: 0908354dac1b8a65a215da1ca0c9c78dcd83014f
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Siapkan alat
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          sudo apt-get update -q
+          sudo apt-get install -y -q bc bison flex build-essential libssl-dev libelf-dev rsync cpio
+          mkdir -p src clang kbt hasil
+          df -h .
+
+      - name: Ambil source kernel
+        run: |
+          git -C src init -q .
+          git -C src fetch -q --depth 1 "$SUMBER/kernel/common" "refs/tags/$TAG"
+          git -C src checkout -q FETCH_HEAD
+          test "$(git -C src rev-parse HEAD)" = "$COMMIT"
+
+      - name: Ambil compiler Google
+        run: |
+          CABANG=refs/heads/main-kernel-build-2024
+          curl -fSL --retry 5 --retry-all-errors -o clang.tgz "$SUMBER/platform/prebuilts/clang/host/linux-x86/+archive/$CABANG/clang-r510928.tar.gz"
+          tar xzf clang.tgz -C clang && rm clang.tgz
+          curl -fSL --retry 5 --retry-all-errors -o kbt.tgz "$SUMBER/kernel/prebuilts/build-tools/+archive/$CABANG/linux-x86.tar.gz"
+          tar xzf kbt.tgz -C kbt && rm kbt.tgz
+
+      - name: Tulis skrip
+        run: |
+          cat > build_kernel.sh <<'SKRIP'
+          #!/usr/bin/env bash
+          # HuntersOS Kernel - rodin (GKI android15-6.6, KMI 8)
+          # Pakai: build_kernel.sh <src> <clang> <kbt> <out> <nama>
+          set -euo pipefail
+          SRC=$(realpath "$1"); CLANG=$(realpath "$2"); KBT=$(realpath "$3"); mkdir -p "$4"; OUT=$(realpath "$4"); NAMA=$5
+          [[ $NAMA =~ ^[A-Za-z0-9._-]{1,24}$ ]] || { echo "Nama hanya boleh huruf, angka, titik, - dan _"; exit 1; }
+          export PATH="$CLANG/bin:$PATH" ARCH=arm64 LLVM=1 LLVM_IAS=1
+          export KBUILD_BUILD_USER=rollinghunters KBUILD_BUILD_HOST=HuntersOS
+          export KCFLAGS=-D__ANDROID_COMMON_KERNEL__
+          # LOCALVERSION diisi supaya tidak ditambah tanda +
+          MK=(make -C "$SRC" O="$OUT" LOCALVERSION= PAHOLE="$KBT/bin/pahole")
+          "${MK[@]}" gki_defconfig
+          "$SRC/scripts/config" --file "$OUT/.config" --set-str LOCALVERSION "-android15-8-$NAMA" -d LOCALVERSION_AUTO
+          # Modul bawaan (Bluetooth, zram, dll.) ditandatangani kunci Google.
+          # Tanpa baris ini, kernel buatan sendiri menolak modul itu.
+          "$SRC/scripts/config" --file "$OUT/.config" -d MODULE_SIG_PROTECT
+          "${MK[@]}" olddefconfig
+          "${MK[@]}" prepare
+          REL=$("${MK[@]}" -s kernelrelease); echo "Versi kernel: $REL"
+          [[ $REL == "6.6.118-android15-8-$NAMA" ]] || { echo "Versi kernel tidak sesuai"; exit 1; }
+          for c in DEBUG_INFO_BTF CFI_CLANG MODVERSIONS MODULE_SIG; do grep -q "^CONFIG_$c=y" "$OUT/.config" || { echo "CONFIG_$c hilang"; exit 1; }; done
+          [ "${CEK_SAJA:-0}" = 1 ] && exit 0
+          "${MK[@]}" -j"$(nproc)" Image
+          grep -a -q "Linux version $REL " "$OUT/arch/arm64/boot/Image" || { echo "Nama tidak ada di Image"; exit 1; }
+          echo "SELESAI: $REL"
+          SKRIP
+          cat > cek_kmi.py <<'SKRIP'
+          #!/usr/bin/env python3
+          """Bandingkan CRC simbol hasil build dengan daftar KMI resmi Google."""
+          import re, sys
+          stg, dilindungi, symvers = sys.argv[1:4]
+          resmi = {}
+          for blok in re.findall(r'^elf_symbol \{\n(.*?)^\}', open(stg).read(), re.S | re.M):
+              n = re.search(r'^  name: "([^"]+)"', blok, re.M); c = re.search(r'^  crc: (0x[0-9a-f]+)', blok, re.M)
+              if n and c: resmi[n[1]] = int(c[1], 16)
+          punya = {}
+          for b in open(symvers):
+              k = b.split('\t')
+              if len(k) > 2: punya[k[1]] = int(k[0], 16)
+          # Simbol ini disediakan modul bawaan HP (Bluetooth, zsmalloc, dll.), bukan kernel
+          modul = set(open(dilindungi).read().split())
+          tidak_ada = set(resmi) - set(punya)
+          hilang = sorted(n for n in tidak_ada if n not in modul and not n.startswith('zs_')); beda = sorted(n for n in resmi if n in punya and punya[n] != resmi[n])
+          print(f"Simbol KMI resmi: {len(resmi)}, cocok: {len(resmi)-len(tidak_ada)-len(beda)}, milik modul: {len(tidak_ada)-len(hilang)}, hilang: {len(hilang)}, beda: {len(beda)}")
+          for n in (hilang + beda)[:20]: print("  masalah:", n)
+          if len(resmi) < 1000 or hilang or beda: sys.exit("KMI tidak cocok, JANGAN di-flash")
+          SKRIP
+
+      - name: Build kernel
+        env:
+          NAMA: ${{ inputs.nama }}
+        run: bash build_kernel.sh src clang kbt out "$NAMA"
+
+      - name: Cek kecocokan dengan modul bawaan HP
+        run: python3 cek_kmi.py src/android/abi_gki_aarch64.stg src/android/abi_gki_protected_exports_aarch64 out/vmlinux.symvers
+
+      - name: Kumpulkan hasil
+        run: |
+          cp out/arch/arm64/boot/Image hasil/Image
+          cp out/.config hasil/config.txt
+          (cd hasil && sha256sum Image | tee sha256.txt)
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: HuntersOS-Kernel-rodin
+          path: hasil/
+          if-no-files-found: error
+          
