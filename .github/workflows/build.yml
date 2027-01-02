@@ -81,6 +81,8 @@ jobs:
           "$SRC/scripts/config" --file "$OUT/.config" -e MEMFD_ASHMEM_SHIM -m TLS -e USB_XHCI_PCI -d USB_XHCI_PCI_RENESAS
           # AutoFDO: kernel dioptimalkan dengan profil resmi Google yang ada di source (direkam di 6.6.142)
           "$SRC/scripts/config" --file "$OUT/.config" -e AUTOFDO_CLANG
+          # ThinLTO: kernel dioptimalkan lintas file
+          "$SRC/scripts/config" --file "$OUT/.config" -d LTO_NONE -d LTO_CLANG_FULL -e LTO_CLANG_THIN
           PROFIL="$SRC/android/gki/aarch64/afdo/kernel.afdo"
           [ -s "$PROFIL" ] || { echo "Profil AutoFDO tidak ada"; exit 1; }
           MK+=(CLANG_AUTOFDO_PROFILE="$PROFIL")
@@ -88,7 +90,7 @@ jobs:
           "${MK[@]}" prepare
           REL=$("${MK[@]}" -s kernelrelease); echo "Versi kernel: $REL"
           [[ $REL == "$VERSI-android15-8-$NAMA" ]] || { echo "Versi kernel tidak sesuai"; exit 1; }
-          for c in DEBUG_INFO_BTF CFI_CLANG MODVERSIONS MODULE_SIG MEMFD_ASHMEM_SHIM USB_XHCI_PCI STREAM_PARSER AUTOFDO_CLANG; do grep -q "^CONFIG_$c=y" "$OUT/.config" || { echo "CONFIG_$c hilang"; exit 1; }; done
+          for c in DEBUG_INFO_BTF CFI_CLANG MODVERSIONS MODULE_SIG MEMFD_ASHMEM_SHIM USB_XHCI_PCI STREAM_PARSER AUTOFDO_CLANG LTO_CLANG_THIN; do grep -q "^CONFIG_$c=y" "$OUT/.config" || { echo "CONFIG_$c hilang"; exit 1; }; done
           [ "${CEK_SAJA:-0}" = 1 ] && exit 0
           "${MK[@]}" -j"$(nproc)" Image
           grep -q -- "-fprofile-sample-use=$PROFIL" "$OUT/kernel/sched/.core.o.cmd" || { echo "Profil AutoFDO tidak terpakai"; exit 1; }
@@ -162,4 +164,3 @@ jobs:
           name: HuntersOS-Kernel-rodin
           path: hasil/
           if-no-files-found: error
-          
